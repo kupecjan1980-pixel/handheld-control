@@ -46,6 +46,59 @@ def session_ending() -> bool:
         return False
 
 
+def install_recovery(view, url: str) -> None:
+    """The window never stays grey or frozen: the page's process gone (crash, out of memory) → loaded again;
+    not answering for 10 s → ended and loaded again; after the computer wakes from sleep or hibernation (the GPU
+    may have lost what it drew) → loaded again."""
+    def reload(*_):
+        view.load_uri(url)
+        return False
+
+    view.connect("web-process-terminated", lambda *_: GLib.timeout_add(500, reload))
+    stuck = {"id": 0}
+
+    def still_stuck():
+        stuck["id"] = 0
+        if not view.get_property("is-web-process-responsive"):
+            view.terminate_web_process()  # (then web-process-terminated loads it again)
+        return False
+
+    def responsive(*_):
+        if not view.get_property("is-web-process-responsive") and not stuck["id"]:
+            stuck["id"] = GLib.timeout_add_seconds(10, still_stuck)
+        elif view.get_property("is-web-process-responsive") and stuck["id"]:
+            GLib.source_remove(stuck["id"])
+            stuck["id"] = 0
+    view.connect("notify::is-web-process-responsive", responsive)
+    # (WebKit only notices a frozen page when it sends it something, a click or a resize: an idle window sends
+    # nothing, so the page is asked a trivial question every 15 s; no answer in 10 s → ended, loaded again)
+    probe = {"waiting": 0}
+
+    def answered(*_):
+        if probe["waiting"]:
+            GLib.source_remove(probe["waiting"])
+            probe["waiting"] = 0
+
+    def no_answer():
+        probe["waiting"] = 0
+        view.terminate_web_process()
+        return False
+
+    def ask():
+        if not probe["waiting"] and not view.is_loading():
+            probe["waiting"] = GLib.timeout_add_seconds(10, no_answer)
+            view.evaluate_javascript("1", -1, None, None, None, answered)
+        return True
+    GLib.timeout_add_seconds(15, ask)
+    try:
+        bus = Gio.bus_get_sync(Gio.BusType.SYSTEM, None)
+        bus.signal_subscribe("org.freedesktop.login1", "org.freedesktop.login1.Manager", "PrepareForSleep",
+                             "/org/freedesktop/login1", None, Gio.DBusSignalFlags.NONE,
+                             lambda *a: a[5].unpack()[0] or GLib.timeout_add_seconds(2, reload))
+    except GLib.Error:
+        pass
+
+
 def main() -> int:
     url = next(a for a in sys.argv[1:] if not a.startswith("--"))
     app = Gtk.Application(application_id=APP_ID)
@@ -67,6 +120,7 @@ def main() -> int:
     settings.set_enable_developer_extras(False)
     view.load_uri(url)
     win.add(view)
+    install_recovery(view, url)
 
     def close(*_):
         # closing: the window goes, HHC stays (the user: X and the taskbar's "Zavřít" only minimised it before,
@@ -82,7 +136,9 @@ def main() -> int:
         win.connect("delete-event", close)
     if app is not None:
         app.hold()  # (kept: it has no window of its own)
-        app.connect("activate", lambda *_: (win.show_all(), win.present()))
+        # a new start of HHC Desktop shows the window with the page loaded afresh: the user started it again
+        # because it was grey after 11 days open (its page alive, nothing drawn), and it came back as it was
+        app.connect("activate", lambda *_: (view.load_uri(url), win.show_all(), win.present()))
 
     def key(_w, ev):
         if ev.keyval in (Gdk.KEY_q, Gdk.KEY_Q) and ev.state & Gdk.ModifierType.CONTROL_MASK:
