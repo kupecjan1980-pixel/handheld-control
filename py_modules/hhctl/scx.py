@@ -7,6 +7,8 @@ scheduler exits (or crashes), the kernel falls back to its own scheduler.
 """
 
 import json
+import os
+import re
 import subprocess
 import time
 
@@ -18,6 +20,13 @@ DEST = ["org.scx.Loader", "/org/scx/Loader", "org.scx.Loader"]
 # scx_loader's SchedMode values
 MODES = {"auto": 0, "gaming": 1, "powersave": 2, "lowlatency": 3}
 RETRY = 60  # seconds before starting a scheduler again that didn't stay up
+# scx_loader's own config: the scheduler it starts at boot, before this plugin runs. Bazzite ships
+# default_sched = "scx_lavd" there, so lavd always ran first and refused the plugin's choice while it
+# was starting ("Scheduler wasn't finished yet"); on a DeskMini X600 (kernel 7.2.9, scx 1.1.3) lavd also
+# stalled a boot task for 30+ s until the kernel ejected it, and one boot froze on the logo with it.
+# The plugin's choice is written there too, so the boot starts it straight away.
+CONFIGS = ["/etc/scx_loader/config.toml", "/etc/scx_loader.toml"]
+TOML_MODES = {"auto": "Auto", "gaming": "Gaming", "powersave": "PowerSave", "lowlatency": "LowLatency"}
 
 
 def short(name: str) -> str:
@@ -29,6 +38,7 @@ class Scx:
         self.tried: dict[str, float] = {}  # name -> when we last started it
         self._supported: list[str] = []
         self._asked = -60.0
+        self._booted: tuple[str, str] | None = None  # the boot default last written
 
     def _get(self, prop: str):
         try:
@@ -77,8 +87,51 @@ class Scx:
         val = self._get("SchedulerMode")
         return next((k for k, v in MODES.items() if v == val), None)
 
+    def boot_default(self, name: str, mode: str) -> bool:
+        """Puts the choice in scx_loader's config as its boot default ("off": none), if the file exists
+        (scx_loader starts nothing at boot without one). The first change keeps the file as it was beside
+        it (.hhc-orig). True if the file changed."""
+        path = next((c for c in CONFIGS if os.path.isfile(c)), None)
+        if path is None:
+            return False
+        try:
+            with open(path, encoding="utf-8") as f:
+                text = f.read()
+        except OSError:
+            return False
+        lines = [l for l in text.splitlines() if not re.match(r"\s*#?\s*default_(sched|mode)\s*=", l)]
+        head = ([] if name == "off" else
+                [f'default_sched = "{name}"', f'default_mode = "{TOML_MODES.get(mode, "Auto")}"'])
+        new = "\n".join(head + lines) + "\n"
+        if name == "off":  # nothing at boot: the kernel's own scheduler until the plugin starts one
+            old = [l for l in text.splitlines() if re.match(r"\s*default_(sched|mode)\s*=", l)]
+            if not old:
+                return False
+            new = "\n".join(lines) + "\n"
+        elif all(h in text.splitlines() for h in head) and not any(
+                re.match(r"\s*default_(sched|mode)\s*=", l) and l not in head for l in text.splitlines()):
+            return False
+        if not os.path.exists(path + ".hhc-orig"):
+            try:
+                with open(path + ".hhc-orig", "w", encoding="utf-8") as f:
+                    f.write(text)
+            except OSError:
+                pass
+        tmp = path + ".hhc-tmp"
+        try:
+            with open(tmp, "w", encoding="utf-8") as f:
+                f.write(new)
+            os.chmod(tmp, os.stat(path).st_mode & 0o7777)
+            os.replace(tmp, path)
+        except OSError:
+            return False
+        return True
+
     def apply(self, name: str, mode: str) -> None:
         """name: a scx_loader scheduler, or "off" for the kernel's default."""
+        if self._booted != (name, mode):
+            self.boot_default(name, mode)
+            self._booted = (name, mode)
         if name == "off":
             if self.running():
                 self._call("StopScheduler")
