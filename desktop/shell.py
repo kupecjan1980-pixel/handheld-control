@@ -5,9 +5,14 @@ effect, and opening HHC Desktop again shows the same window (one runs at a time;
 and exits with HANDED_OVER, so the launcher leaves the backend running). Quit, which puts everything back: Ctrl+Q.
    shell.py <url>"""
 
+import json
 import os
 import signal
+import subprocess
 import sys
+import time
+import urllib.parse
+import urllib.request
 
 import gi
 
@@ -27,6 +32,8 @@ def started_at_login() -> bool:
     app-…@autostart.service), or asked to with --hidden: then it starts with its window hidden."""
     if "--hidden" in sys.argv or os.environ.get("HHC_HIDDEN") == "1":
         return True
+    if os.environ.get("HHC_RESTARTED"):
+        return False  # (restart_self: the window was showing)
     try:
         with open("/proc/self/cgroup") as f:
             return "autostart" in f.read()
@@ -46,50 +53,73 @@ def session_ending() -> bool:
         return False
 
 
-def install_recovery(view, url: str) -> None:
-    """The window never stays grey or frozen: the page's process gone (crash, out of memory) → loaded again;
-    not answering for 10 s → ended and loaded again; after the computer wakes from sleep or hibernation (the GPU
-    may have lost what it drew) → loaded again."""
+ASK_EVERY = 15      # s: how often the page is asked whether the panel is there
+RELOAD_AFTER = 30   # s without a good answer: the page is ended and loaded again
+RESTART_AFTER = 60  # s without one: this process starts itself again
+
+
+def backend_answers(url: str) -> bool:
+    """(While the backend is away the window isn't restarted over and over, only loaded again.)"""
+    try:
+        with urllib.request.urlopen(urllib.parse.urljoin(url, "/ping"), timeout=2) as r:
+            return r.status == 200
+    except OSError:
+        return False
+
+
+def restart_self(win) -> None:
+    """The same process starts afresh (same pid, so the launcher goes on waiting for it), hidden if it was hidden,
+    on the workspace it was on (Hyprland)."""
+    env = dict(os.environ, HHC_RESTARTED="1")
+    env["HHC_HIDDEN"] = "0" if win.get_visible() else "1"
+    env.pop("HHC_WORKSPACE", None)
+    if env.get("HYPRLAND_INSTANCE_SIGNATURE"):
+        try:
+            out = subprocess.run(["hyprctl", "clients", "-j"], capture_output=True, timeout=3).stdout
+            env["HHC_WORKSPACE"] = next(str(c["workspace"]["id"]) for c in json.loads(out) if c["pid"] == os.getpid())
+        except (OSError, ValueError, KeyError, StopIteration, subprocess.SubprocessError):
+            pass
+    args = [a for a in sys.argv[1:] if a != "--hidden"]
+    os.execve(sys.executable, [sys.executable, os.path.abspath(__file__), *args], env)
+
+
+def install_recovery(view, win, url: str):
+    """The window never stays grey or frozen. The page's process gone → loaded again; after waking from sleep (the
+    GPU may have lost what it drew) → loaded again. And every ASK_EVERY s the page is asked whether the panel is
+    there: no → ended and loaded again, and if that doesn't help, this process starts itself again. That last step
+    is needed: WebKit itself can go dead inside this process (2.54.1, seen after 6 days open: GTK's main loop ran
+    on, but WebKit handled nothing any more: not a load, not an answer, not even its page process dying), and then
+    every WebKit call made to put it right does nothing either. So it's judged only by the time since the last
+    good answer, never by what WebKit says about itself (is-loading, is-web-process-responsive).
+    Returns a function: seconds since the last good answer."""
+    seen = {"good": time.monotonic(), "reloaded": False}  # (monotonic: stands still while the computer sleeps)
+
     def reload(*_):
         view.load_uri(url)
         return False
 
     view.connect("web-process-terminated", lambda *_: GLib.timeout_add(500, reload))
-    stuck = {"id": 0}
 
-    def still_stuck():
-        stuck["id"] = 0
-        if not view.get_property("is-web-process-responsive"):
-            view.terminate_web_process()  # (then web-process-terminated loads it again)
-        return False
+    def answered(v, result):
+        try:
+            if v.evaluate_javascript_finish(result).to_boolean():
+                seen.update(good=time.monotonic(), reloaded=False)
+        except GLib.Error:
+            pass
 
-    def responsive(*_):
-        if not view.get_property("is-web-process-responsive") and not stuck["id"]:
-            stuck["id"] = GLib.timeout_add_seconds(10, still_stuck)
-        elif view.get_property("is-web-process-responsive") and stuck["id"]:
-            GLib.source_remove(stuck["id"])
-            stuck["id"] = 0
-    view.connect("notify::is-web-process-responsive", responsive)
-    # (WebKit only notices a frozen page when it sends it something, a click or a resize: an idle window sends
-    # nothing, so the page is asked a trivial question every 15 s; no answer in 10 s → ended, loaded again)
-    probe = {"waiting": 0}
-
-    def answered(*_):
-        if probe["waiting"]:
-            GLib.source_remove(probe["waiting"])
-            probe["waiting"] = 0
-
-    def no_answer():
-        probe["waiting"] = 0
-        view.terminate_web_process()
-        return False
+    def silent_for() -> float:
+        return time.monotonic() - seen["good"]
 
     def ask():
-        if not probe["waiting"] and not view.is_loading():
-            probe["waiting"] = GLib.timeout_add_seconds(10, no_answer)
-            view.evaluate_javascript("1", -1, None, None, None, answered)
+        if silent_for() >= RESTART_AFTER and backend_answers(url):
+            restart_self(win)
+        if silent_for() >= RELOAD_AFTER and not seen["reloaded"]:
+            seen["reloaded"] = True
+            view.terminate_web_process()
+            GLib.timeout_add(1000, reload)
+        view.evaluate_javascript("!!document.querySelector('#panel > *')", -1, None, None, None, answered)
         return True
-    GLib.timeout_add_seconds(15, ask)
+    GLib.timeout_add_seconds(ASK_EVERY, ask)
     try:
         bus = Gio.bus_get_sync(Gio.BusType.SYSTEM, None)
         bus.signal_subscribe("org.freedesktop.login1", "org.freedesktop.login1.Manager", "PrepareForSleep",
@@ -97,6 +127,19 @@ def install_recovery(view, url: str) -> None:
                              lambda *a: a[5].unpack()[0] or GLib.timeout_add_seconds(2, reload))
     except GLib.Error:
         pass
+    return silent_for
+
+
+def back_to_workspace(ws: str) -> bool:
+    for cmd in ([f"hl.dsp.window.move({{workspace = {ws}, follow = false, window = \"pid:{os.getpid()}\"}})"],
+                ["movetoworkspacesilent", f"{ws},pid:{os.getpid()}"]):
+        try:
+            r = subprocess.run(["hyprctl", "dispatch", *cmd], capture_output=True, text=True, timeout=3)
+            if r.stdout.strip() == "ok":
+                break
+        except (OSError, subprocess.SubprocessError):
+            pass
+    return False
 
 
 def main() -> int:
@@ -120,7 +163,7 @@ def main() -> int:
     settings.set_enable_developer_extras(False)
     view.load_uri(url)
     win.add(view)
-    install_recovery(view, url)
+    silent_for = install_recovery(view, win, url)
 
     def close(*_):
         # closing: the window goes, HHC stays (the user: X and the taskbar's "Zavřít" only minimised it before,
@@ -138,7 +181,14 @@ def main() -> int:
         app.hold()  # (kept: it has no window of its own)
         # a new start of HHC Desktop shows the window with the page loaded afresh: the user started it again
         # because it was grey after 11 days open (its page alive, nothing drawn), and it came back as it was
-        app.connect("activate", lambda *_: (view.load_uri(url), win.show_all(), win.present()))
+        # (and if the page hasn't answered lately, loading it won't help: the whole window starts again)
+        def show(*_):
+            win.show_all()
+            if silent_for() > 2 * ASK_EVERY and backend_answers(url):
+                restart_self(win)
+            view.load_uri(url)
+            win.present()
+        app.connect("activate", show)
 
     def key(_w, ev):
         if ev.keyval in (Gdk.KEY_q, Gdk.KEY_Q) and ev.state & Gdk.ModifierType.CONTROL_MASK:
@@ -153,7 +203,11 @@ def main() -> int:
     if started_at_login():
         view.show()  # (the page loads and runs; the window shows on the next start of HHC Desktop)
     else:
+        if os.environ.get("HHC_RESTARTED"):
+            win.set_focus_on_map(False)  # (it comes back by itself: not over what the user is doing)
         win.show_all()
+        if ws := os.environ.pop("HHC_WORKSPACE", ""):
+            GLib.timeout_add(700, back_to_workspace, ws)
     Gtk.main()
     return 0
 
