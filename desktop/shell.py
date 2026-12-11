@@ -86,11 +86,9 @@ def restart_self(win) -> None:
 def install_recovery(view, win, url: str):
     """The window never stays grey or frozen. The page's process gone → loaded again; after waking from sleep (the
     GPU may have lost what it drew) → loaded again. And every ASK_EVERY s the page is asked whether the panel is
-    there: no → ended and loaded again, and if that doesn't help, this process starts itself again. That last step
-    is needed: WebKit itself can go dead inside this process (2.54.1, seen after 6 days open: GTK's main loop ran
-    on, but WebKit handled nothing any more: not a load, not an answer, not even its page process dying), and then
-    every WebKit call made to put it right does nothing either. So it's judged only by the time since the last
-    good answer, never by what WebKit says about itself (is-loading, is-web-process-responsive).
+    there: no → ended and loaded again, and if that doesn't help, this process starts itself again. It's judged only
+    by the time since the last good answer, never by what WebKit says about itself (is-loading,
+    is-web-process-responsive): a view that is no longer working answers nothing, and says nothing is wrong.
     Returns a function: seconds since the last good answer."""
     seen = {"good": time.monotonic(), "reloaded": False}  # (monotonic: stands still while the computer sleeps)
 
@@ -174,9 +172,10 @@ def main() -> int:
             return False
         win.hide()
         return True
-    # (Hyprland has no taskbar to bring it back from: there it closes as before)
-    if not os.environ.get("HYPRLAND_INSTANCE_SIGNATURE"):
-        win.connect("delete-event", close)
+    # (On Hyprland too, where a new start brings it back. It used to be left out there, and GTK then destroyed the
+    # window while this process lived on: the next start showed what was left of it, an empty grey window.)
+    win.connect("delete-event", close)
+    win.connect("destroy", lambda *_: Gtk.main_quit())  # (never a process whose window is gone)
     if app is not None:
         app.hold()  # (kept: it has no window of its own)
         # a new start of HHC Desktop shows the window with the page loaded afresh: the user started it again
@@ -209,7 +208,9 @@ def main() -> int:
         if ws := os.environ.pop("HHC_WORKSPACE", ""):
             GLib.timeout_add(700, back_to_workspace, ws)
     Gtk.main()
-    return 0
+    # (straight out: Python's and WebKit's own clean-up once hung here for good, and the next start waited for it)
+    sys.stdout.flush()
+    os._exit(0)
 
 
 if __name__ == "__main__":
