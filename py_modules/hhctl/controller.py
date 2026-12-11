@@ -1975,10 +1975,10 @@ class Controller:
 
     def _perf_state(self, g: dict, tdp_now: int | None) -> dict:
         used, total = gpu.memory_mb()
-        ok = self.freqcap.available()[0]
         return {
-            "cpu_mhz": self.freqcap.avg_mhz() if ok else None,
-            "cpu_peak_mhz": self.freqcap.peak_mhz() if ok else None,
+            # The clock is shown even without a cpufreq driver to cap it.
+            "cpu_mhz": self.freqcap.avg_mhz(),
+            "cpu_peak_mhz": self.freqcap.peak_mhz(),
             "cpu_util": round(self.cpu_util.value) if self.cpu_util.value is not None else None,
             "cpu_temp_c": round(t) if (t := fan.cpu_temp()) is not None else None,
             "ram_used_mb": used, "ram_total_mb": total,

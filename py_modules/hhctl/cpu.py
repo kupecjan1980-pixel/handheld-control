@@ -21,6 +21,7 @@ from . import proc, sysfs
 
 CPU_ROOT = "/sys/devices/system/cpu"
 CPUFREQ = "/sys/devices/system/cpu/cpufreq"
+PROC_CPUINFO = "/proc/cpuinfo"
 NO_TURBO = "/sys/devices/system/cpu/intel_pstate/no_turbo"
 ITMT = "/sys/kernel/debug/x86/sched_itmt_enabled"
 AMD_PREFCORE = "/sys/devices/system/cpu/amd_pstate/prefcore"
@@ -431,14 +432,30 @@ class FreqCap:
         vals = {sysfs.read_int(f"{p}/scaling_max_freq") for p in self._policies()}
         return sorted((v // 1000 for v in vals if v), reverse=True)
 
-    def peak_mhz(self) -> int | None:
+    def _cur_khz(self) -> list[int]:
         vals = [sysfs.read_int(f"{p}/scaling_cur_freq") for p in self._policies()]
         vals = [v for v in vals if v]
+        if vals:
+            return vals
+        # No cpufreq driver at all (amd_pstate finds no _CPC in some mini PC
+        # firmware and acpi-cpufreq is a module nobody loaded): the kernel
+        # still measures each core's clock from APERF/MPERF for /proc/cpuinfo.
+        out = []
+        for line in (sysfs.read(PROC_CPUINFO) or "").splitlines():
+            key, _, value = line.partition(":")
+            if key.strip() == "cpu MHz":
+                try:
+                    out.append(int(float(value) * 1000))
+                except ValueError:
+                    pass
+        return [v for v in out if v > 0]
+
+    def peak_mhz(self) -> int | None:
+        vals = self._cur_khz()
         return max(vals) // 1000 if vals else None
 
     def avg_mhz(self) -> int | None:
-        vals = [sysfs.read_int(f"{p}/scaling_cur_freq") for p in self._policies()]
-        vals = [v for v in vals if v]
+        vals = self._cur_khz()
         return sum(vals) // len(vals) // 1000 if vals else None
 
     def _write_all(self, khz_for) -> None:

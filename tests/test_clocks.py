@@ -84,6 +84,15 @@ fc.apply(100); assert fc.limits_mhz() == [400], "clamped to the hardware minimum
 fc.restore(); assert fc.limits_mhz() == [4800, 3500]
 print("cpu cap: per-core-type clamp, offline policy skipped, restore ok")
 
+# --- no cpufreq driver: the clock still comes from /proc/cpuinfo ---
+real_cf = cpu.CPUFREQ; cpu.CPUFREQ = f"{tmp}/no-cpufreq"
+cpu.PROC_CPUINFO = f"{tmp}/cpuinfo"
+w(cpu.PROC_CPUINFO, "processor\t: 0\ncpu MHz\t\t: 1631.430\n\nprocessor\t: 1\ncpu MHz\t\t: 4401.5\n")
+fc2 = cpu.FreqCap()
+assert fc2.available()[0] is False and fc2.avg_mhz() == 3016 and fc2.peak_mhz() == 4401
+cpu.CPUFREQ = real_cf
+print("no cpufreq: clock from /proc/cpuinfo ok")
+
 # --- controller wiring ---
 from hhctl import controller
 ctl = controller.Controller(os.path.join(tmp, "s", "s.json"))
