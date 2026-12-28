@@ -321,15 +321,19 @@ class Controller:
     def _load(self) -> dict:
         try:
             with open(self.settings_path) as f:
-                return _merge(DEFAULTS, json.load(f))
+                s = _merge(DEFAULTS, json.load(f))
+            s["cpu"]["scx"] = None  # (0.10.146) the scheduler is never restored: set by hand after each boot
+            return s
         except (OSError, ValueError):
             return copy.deepcopy(DEFAULTS)
 
     def save(self) -> None:
         os.makedirs(os.path.dirname(self.settings_path), exist_ok=True)
         tmp = self.settings_path + f".tmp{os.getpid()}"  # (two writers, the plugin and HHC Desktop: each its own)
+        kept = copy.deepcopy(self.settings)
+        kept["cpu"]["scx"] = None  # (0.10.146) not saved: a new start leaves the scheduler as the system has it
         with open(tmp, "w") as f:
-            json.dump(self.settings, f, indent=2)
+            json.dump(kept, f, indent=2)
         os.replace(tmp, self.settings_path)
         self._settings_mtime = self._file_mtime()
 

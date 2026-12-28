@@ -24,7 +24,9 @@ RETRY = 60  # seconds before starting a scheduler again that didn't stay up
 # default_sched = "scx_lavd" there, so lavd always ran first and refused the plugin's choice while it
 # was starting ("Scheduler wasn't finished yet"); on a DeskMini X600 (kernel 7.2.9, scx 1.1.3) lavd also
 # stalled a boot task for 30+ s until the kernel ejected it, and one boot froze on the logo with it.
-# The plugin's choice is written there too, so the boot starts it straight away.
+# (0.10.146, user 28 Dec 2026) Nothing is kept for the boot any more: the user picks a scheduler by hand each
+# time. A boot default (Bazzite's or one HHC wrote before) is taken out of the file once; on the DeskMini
+# scx_p2dq at boot left the iGPU without its driver (no DRM node), as lavd had on 5 Dec.
 CONFIGS = ["/etc/scx_loader/config.toml", "/etc/scx_loader.toml"]
 TOML_MODES = {"auto": "Auto", "gaming": "Gaming", "powersave": "PowerSave", "lowlatency": "LowLatency"}
 
@@ -129,9 +131,9 @@ class Scx:
 
     def apply(self, name: str, mode: str) -> None:
         """name: a scx_loader scheduler, or "off" for the kernel's default."""
-        if self._booted != (name, mode):
-            self.boot_default(name, mode)
-            self._booted = (name, mode)
+        if self._booted is None:  # (0.10.146) never a boot default: the choice lasts until the next boot
+            self.boot_default("off", mode)
+            self._booted = ("off", mode)
         if name == "off":
             if self.running():
                 self._call("StopScheduler")

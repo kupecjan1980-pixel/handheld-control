@@ -16,12 +16,12 @@ PROFILED: dict[str, tuple[str, ...] | None] = {
     "epp": None,
     "gpu": None,
     "fan": None,
-    "cpu": ("boost", "smt", "cores", "cap", "cap_mhz", "temp_limit", "ccx_off", "scx", "scx_mode"),
+    "cpu": ("boost", "smt", "cores", "cap", "cap_mhz", "temp_limit", "ccx_off"),  # (0.10.146) no scheduler in game profiles: the user sets it by hand
 }
 # "Leave it as the system set it" (None) can't undo what a profile changed:
 # these put the system's usual state back instead.
 NEUTRAL = {("cpu", "boost"): True, ("cpu", "smt"): True, ("cpu", "cores"): "all",
-           ("cpu", "ccx_off"): False, ("cpu", "scx"): "off"}
+           ("cpu", "ccx_off"): False}
 
 
 def _keys(settings: dict, section: str) -> tuple[str, ...]:

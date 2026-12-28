@@ -76,15 +76,14 @@ scx.proc.run = missing
 assert "scx_loader" in scx.Scx().available()[1]
 print("scx ok")
 
-# the choice becomes scx_loader's boot default (Bazzite ships scx_lavd there)
+# (0.10.146) no boot default any more: the first apply takes a boot default out, the choice stays out of the file
 cfg = f"{tmp}/scx_config.toml"; scx.CONFIGS = [cfg]
 w(cfg, '#default_sched = "scx_lavd"\ndefault_sched = "scx_lavd"\ndefault_mode = "Auto"\n\n[scheds.scx_lavd]\nauto_mode = []\n')
 k = scx.Scx(); k.tried["scx_p2dq"] = time.monotonic(); k.apply("scx_p2dq", "gaming")
 got = open(cfg).read()
-assert got.startswith('default_sched = "scx_p2dq"\ndefault_mode = "Gaming"\n') and got.count("default_") == 2, got
-assert "[scheds.scx_lavd]" in got and open(cfg + ".hhc-orig").read().count("scx_lavd") == 3
-assert not k.boot_default("scx_p2dq", "gaming")  # unchanged: not rewritten
-k.apply("off", "gaming"); got = open(cfg).read(); assert "default_" not in got and "[scheds.scx_lavd]" in got, got
+assert "default_" not in got and "[scheds.scx_lavd]" in got, got
+assert open(cfg + ".hhc-orig").read().count("scx_lavd") == 3
+k.tried["scx_lavd"] = time.monotonic(); k.apply("scx_lavd", "powersave"); assert "default_" not in open(cfg).read()
 assert not k.boot_default("off", "gaming")
 print("scx boot default ok")
 shutil.rmtree(tmp)
